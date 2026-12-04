@@ -10,15 +10,22 @@
 //!   Termoil's event loop has no frame to count on.
 //! - [`payload`] turns counts into GA4 Measurement Protocol bodies, and is where Google's limits live.
 //! - [`sender`] is the thread that decides when to send, posts through curl, and keeps the spool.
+//! - [`breadcrumb`] keeps the last feature, category and panel on disk, so the start after a crash can say
+//!   what was being used.
+//!
+//! Every event follows telemetry contract v2 (`docs/telemetry-contract-v2.json`, task-3117): `app`,
+//! `platform`, `format` and `schema` on every event, `errors` on `feature`, `feature_error`, `install_age`
+//! on `app_open`, and the breadcrumb on `app_crash`.
 
 pub mod activity;
+pub mod breadcrumb;
 pub mod payload;
 pub mod sender;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use activity::Activity;
@@ -61,6 +68,32 @@ impl Category {
     }
 }
 
+/// The `app` parameter: this product's id in the ai-service analytics catalog.
+pub const APP: &str = "termoil";
+/// The `format` parameter: Termoil is always a standalone program.
+pub const FORMAT: &str = "standalone";
+/// The `schema` parameter: the telemetry contract version these events follow.
+pub const SCHEMA: u8 = 2;
+
+/// The `kind` codes a `feature_error` may carry. Never message text.
+pub const ERROR_KINDS: [&str; 7] = ["io", "timeout", "invalid_input", "plugin_load", "render", "network", "internal"];
+
+/// The panels a person can be in when a feature starts, the `last_panel` of `app_crash`: the terminal itself,
+/// or one of the window's overlays.
+pub const PANELS: [&str; 7] = ["terminal", "palette", "search", "hints", "themes", "settings", "answer"];
+
+/// How many times a name was used, and how many of those uses ended in a failure the person saw.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Count {
+    pub uses: u32,
+    pub errors: u32,
+}
+
+/// A counted name: its category and the name.
+pub type Key = (Category, String);
+/// A counted failure: its category, the name and the error kind.
+pub type FailureKey = (Category, String, &'static str);
+
 /// The largest layout seen at once during the process, sent in `app_close`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Peaks {
@@ -72,7 +105,11 @@ pub struct Peaks {
 /// Whether anything is being counted, in this process.
 static ON: AtomicBool = AtomicBool::new(false);
 /// Every use counted since the last request, by category and name.
-static TALLY: Mutex<BTreeMap<(Category, String), u32>> = Mutex::new(BTreeMap::new());
+static TALLY: Mutex<BTreeMap<Key, Count>> = Mutex::new(BTreeMap::new());
+/// Every failure counted since the last request, by category, name and kind.
+static FAILURES: Mutex<BTreeMap<FailureKey, u32>> = Mutex::new(BTreeMap::new());
+/// The panel the person was last in, an index into [`PANELS`].
+static PANEL: AtomicU8 = AtomicU8::new(0);
 /// The clock, made when telemetry starts.
 static ACTIVITY: Mutex<Option<Activity>> = Mutex::new(None);
 /// The largest layout seen.
@@ -90,6 +127,9 @@ pub(crate) fn set_on(on: bool) {
     if !on {
         if let Ok(mut tally) = TALLY.lock() {
             tally.clear();
+        }
+        if let Ok(mut failures) = FAILURES.lock() {
+            failures.clear();
         }
         if let Ok(mut clock) = ACTIVITY.lock()
             && let Some(clock) = clock.as_mut()
@@ -112,18 +152,79 @@ pub fn note(category: Category, name: &str) {
         return;
     }
     if let Ok(mut tally) = TALLY.lock() {
-        *tally.entry((category, name)).or_insert(0) += 1;
+        tally.entry((category, name)).or_default().uses += 1;
     }
 }
 
-/// Counts a catalogue action, only when the catalogue has it.
+/// Counts a catalogue action, only when the catalogue has it. An action run as a feature (`Action`) also
+/// becomes the breadcrumb, so a crash during it can name it.
 ///
 /// @param category - `Action` or `Ipc`
 /// @param name - the action's name
 pub fn note_action(category: Category, name: &str) {
     if is_on() && termoil_protocol::action(name).is_some() {
         note(category, name);
+        if category == Category::Action {
+            breadcrumb::note(category.name(), name, panel());
+        }
     }
+}
+
+/// Counts a catalogue action whose failure reached the person: an answer in the window, the search bar's
+/// message, or a failed result over IPC (`termoil +command`, a script or an agent's tool call). Adds one to
+/// the action's `errors` and one `feature_error` of the error's kind. Nothing while telemetry is off, and
+/// nothing for a name the catalogue does not have.
+///
+/// @param action - the action's catalogue name
+/// @param error - what it failed with; only its kind is sent, never its text
+pub fn note_failure(action: &str, error: &termoil_protocol::ActionError) {
+    if !is_on() || termoil_protocol::action(action).is_none() {
+        return;
+    }
+    let name = clean_name(action);
+    if name.is_empty() {
+        return;
+    }
+    let kind = error_kind(action, error);
+    if let Ok(mut tally) = TALLY.lock() {
+        tally.entry((Category::Action, name.clone())).or_default().errors += 1;
+    }
+    if let Ok(mut failures) = FAILURES.lock() {
+        *failures.entry((Category::Action, name, kind)).or_insert(0) += 1;
+    }
+}
+
+/// The `kind` code for an action's failure, from [`ERROR_KINDS`]. A missing or wrong argument, or a pane that
+/// does not exist, is `invalid_input`; a wait that ran out is `timeout`; an update action that failed is
+/// `network`; a search with no pattern or a configuration file that does not parse is `invalid_input`; any
+/// other failure is the shell, a file or a process not starting, which is `io`.
+///
+/// @param action - the action's catalogue name
+/// @param error - what it failed with
+pub fn error_kind(action: &str, error: &termoil_protocol::ActionError) -> &'static str {
+    use termoil_protocol::ActionError;
+    match error {
+        ActionError::Unknown(_) | ActionError::BadArgs(_) | ActionError::NotFound(_) => "invalid_input",
+        ActionError::Timeout => "timeout",
+        ActionError::Failed(_) => match action {
+            "check-for-updates" | "list-updates" | "install-update" => "network",
+            "search-next" | "search-previous" | "reload-config" => "invalid_input",
+            _ => "io",
+        },
+    }
+}
+
+/// Records the panel the person is in now, from [`PANELS`]; any other name is the terminal.
+///
+/// @param name - the panel's name
+pub fn set_panel(name: &str) {
+    let index = PANELS.iter().position(|p| *p == name).unwrap_or(0);
+    PANEL.store(index as u8, Ordering::Relaxed);
+}
+
+/// The panel the person was last in.
+pub fn panel() -> &'static str {
+    PANELS.get(PANEL.load(Ordering::Relaxed) as usize).copied().unwrap_or(PANELS[0])
 }
 
 /// Counts a session started with `program`, by its shell kind; any other program is `other`.
@@ -200,24 +301,37 @@ pub(crate) fn peaks() -> Peaks {
 }
 
 /// Takes everything counted since the last request.
-pub(crate) fn take_tally() -> BTreeMap<(Category, String), u32> {
+pub(crate) fn take_tally() -> BTreeMap<Key, Count> {
     TALLY.lock().map(|mut tally| std::mem::take(&mut *tally)).unwrap_or_default()
+}
+
+/// Takes every failure counted since the last request.
+pub(crate) fn take_failures() -> BTreeMap<FailureKey, u32> {
+    FAILURES.lock().map(|mut failures| std::mem::take(&mut *failures)).unwrap_or_default()
 }
 
 /// Puts back what a request had no room for, so the next one carries it.
 ///
-/// @param rows - the rows to add back
-pub(crate) fn put_back(rows: BTreeMap<(Category, String), u32>) {
+/// @param rows - the uses to add back
+/// @param failures - the failures to add back
+pub(crate) fn put_back(rows: BTreeMap<Key, Count>, failures: BTreeMap<FailureKey, u32>) {
     if let Ok(mut tally) = TALLY.lock() {
         for (key, count) in rows {
-            *tally.entry(key).or_insert(0) += count;
+            let row = tally.entry(key).or_default();
+            row.uses += count.uses;
+            row.errors += count.errors;
+        }
+    }
+    if let Ok(mut waiting) = FAILURES.lock() {
+        for (key, count) in failures {
+            *waiting.entry(key).or_insert(0) += count;
         }
     }
 }
 
-/// How many distinct names are waiting to be sent.
+/// How many distinct names and failures are waiting to be sent.
 pub(crate) fn waiting() -> usize {
-    TALLY.lock().map(|tally| tally.len()).unwrap_or(0)
+    TALLY.lock().map(|tally| tally.len()).unwrap_or(0) + FAILURES.lock().map(|f| f.len()).unwrap_or(0)
 }
 
 /// A name safe to send: itself when it is a plain identifier, cut to GA4's 100 characters, and nothing
@@ -241,19 +355,23 @@ pub enum Permission {
     Headless,
     /// A latency benchmark run.
     Benchmark,
+    /// A process started by cargo (`cargo run`, or a test that `cargo test` started), which is development.
+    Cargo,
 }
 
 impl Permission {
-    /// The binary's answer: `off` in the environment wins, `on` or `debug` allows a headless instance or a
-    /// benchmark, and otherwise those two send nothing.
+    /// The binary's answer: `off` in the environment wins, `on` or `debug` allows a headless instance, a
+    /// benchmark or a process cargo started, and otherwise those three send nothing.
     ///
     /// @param headless - whether this is a `--headless` instance
     /// @param benchmark - whether this is a latency benchmark run
+    /// @param cargo - whether cargo started this process ([`started_by_cargo`])
     /// @param environment - `TERMOIL_TELEMETRY`, when it is set
-    pub fn for_the_binary(headless: bool, benchmark: bool, environment: Option<&str>) -> Permission {
+    pub fn for_the_binary(headless: bool, benchmark: bool, cargo: bool, environment: Option<&str>) -> Permission {
         match environment.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("off" | "0" | "false" | "no") => Permission::Environment,
             Some("on" | "1" | "true" | "yes" | "debug") => Permission::Allowed,
+            _ if cargo => Permission::Cargo,
             _ if benchmark => Permission::Benchmark,
             _ if headless => Permission::Headless,
             _ => Permission::Allowed,
@@ -267,8 +385,15 @@ impl Permission {
             Permission::Environment => "environment",
             Permission::Headless => "headless",
             Permission::Benchmark => "benchmark",
+            Permission::Cargo => "cargo",
         }
     }
+}
+
+/// Whether cargo started this process. `cargo run` and `cargo test` set `CARGO` in the environment of what
+/// they start, and a process those start inherits it.
+pub fn started_by_cargo() -> bool {
+    std::env::var_os("CARGO").is_some()
 }
 
 /// `TERMOIL_TELEMETRY`, when it is set.
@@ -314,6 +439,30 @@ pub fn client_id(folder: &Path) -> (String, bool) {
     (id, true)
 }
 
+/// The `install_age` of `app_open`: how many days ago `id.txt` was made, as `d0`, `d1_6`, `d7_29` or
+/// `d30_plus`. The file's creation time where the file system keeps one, its last change otherwise, and
+/// `d0` when neither can be read.
+///
+/// @param folder - the telemetry folder
+/// @param now - the time now
+pub fn install_age(folder: &Path, now: std::time::SystemTime) -> &'static str {
+    let made = std::fs::metadata(folder.join("id.txt")).and_then(|m| m.created().or_else(|_| m.modified()));
+    let days = made.ok().and_then(|at| now.duration_since(at).ok()).map(|age| age.as_secs() / 86_400);
+    age_bucket(days.unwrap_or(0))
+}
+
+/// The `install_age` value for an age in whole days.
+///
+/// @param days - whole days since the client id was made
+pub fn age_bucket(days: u64) -> &'static str {
+    match days {
+        0 => "d0",
+        1..=6 => "d1_6",
+        7..=29 => "d7_29",
+        _ => "d30_plus",
+    }
+}
+
 /// Whether the crash folder holds more reports than at the last start, and remembers the count.
 ///
 /// @param crashes - the folder crash reports are written to
@@ -330,7 +479,8 @@ pub fn crashed_since_last_start(crashes: &Path, folder: &Path) -> bool {
 /// What `app_open` says about this process.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Opening {
-    /// `plain`, `folder` (`--cwd`) or `command` (`--command`).
+    /// `plain`, `folder` (`--cwd`), `command` (`--command`) or `headless`. Sent as `start`; `launch` is
+    /// `headless` for a headless instance and `interactive` for any other.
     pub launch: &'static str,
     /// `auto`, `gpu` or `cpu`, as configured.
     pub renderer: &'static str,
@@ -340,6 +490,10 @@ pub struct Opening {
     pub channel: &'static str,
     pub first_run: bool,
     pub crashed: bool,
+    /// `d0`, `d1_6`, `d7_29` or `d30_plus` ([`install_age`]).
+    pub install_age: &'static str,
+    /// The breadcrumb the crashed process left, sent in `app_crash` when `crashed` is true.
+    pub last: Option<breadcrumb::Breadcrumb>,
 }
 
 /// The `launch` value for the arguments a window was started with.
@@ -386,7 +540,10 @@ pub fn start(config: &crate::config::Config, permission: Permission, launch: &'s
         channel: crate::update::channel_name(config.updates.channel),
         first_run,
         crashed,
+        install_age: install_age(&folder, std::time::SystemTime::now()),
+        last: if crashed { breadcrumb::read(&folder) } else { None },
     };
+    breadcrumb::set_folder(folder.clone());
     if let Ok(mut clock) = ACTIVITY.lock() {
         *clock = Some(Activity::new(Instant::now()));
     }

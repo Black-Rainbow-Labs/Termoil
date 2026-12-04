@@ -56,6 +56,7 @@ pub fn bridge(
 ) -> Handler {
     Arc::new(move |req: termoil_protocol::Request| {
         let (tx, rx) = crossbeam_channel::bounded(1);
+        let action = failing_action(&req.call);
         if !send(req.call, tx) {
             return Response::from_result(
                 req.id,
@@ -68,8 +69,21 @@ pub fn bridge(
             Ok(crate::app::Outcome::Later(job)) => job(false),
             Err(_) => Err(termoil_protocol::ActionError::Failed("Termoil is shutting down".into())),
         };
+        if let Err(e) = &result {
+            crate::telemetry::note_failure(&action, e);
+        }
         Response::from_result(req.id, result)
     })
+}
+
+/// The action a failed request is counted against in telemetry: the action named by `run-action`, which
+/// only wraps it, and the request's own action otherwise. `telemetry::note_failure` drops a name the
+/// catalogue does not have.
+fn failing_action(call: &termoil_protocol::ActionCall) -> String {
+    match call.args.get("name").and_then(serde_json::Value::as_str) {
+        Some(inner) if call.action == "run-action" => inner.to_string(),
+        _ => call.action.clone(),
+    }
 }
 
 /// The DACL of the socket as SDDL (Windows) or its mode bits as octal (Unix), for the test that

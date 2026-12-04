@@ -36,6 +36,7 @@ pub fn focus_of(ws: &WinState, app: &App) -> Option<PaneId> {
 /// Handles one raw key: bindings first, then the terminal. The release of a key whose press ran a
 /// binding is dropped, so a program reporting key releases never sees half a key.
 pub fn raw_key(ws: &mut WinState, app: &mut App, bound: &[Bound], raw: &RawKey) {
+    note_panel(ws);
     for ev in ws.normalizer.feed(raw) {
         if ws.overlay.is_some() {
             overlay_key(ws, app, &ev);
@@ -53,6 +54,12 @@ pub fn raw_key(ws: &mut WinState, app: &mut App, bound: &[Bound], raw: &RawKey) 
             send_key(app, pane, &ev);
         }
     }
+}
+
+/// Tells telemetry which panel the person is in: the window's overlay, or the terminal when none is open.
+/// It is the `last_panel` of a crash breadcrumb.
+fn note_panel(ws: &WinState) {
+    crate::telemetry::set_panel(ws.overlay.as_ref().map_or("terminal", |o| o.panel_name()));
 }
 
 /// Gives a key to the open palette or search bar; releases are ignored.
@@ -321,6 +328,7 @@ pub fn cursor_moved(ws: &mut WinState, app: &mut App, x: f64, y: f64) {
 
 /// A mouse button went down or up.
 pub fn button(ws: &mut WinState, app: &mut App, state: ElementState, b: winit::event::MouseButton) {
+    note_panel(ws);
     let (x, y) = ws.mouse.pos;
     // The title strip Termoil draws on macOS moves the window, as the title bar it stands in for does.
     if state == ElementState::Pressed && y < ws.title_h as f64 {

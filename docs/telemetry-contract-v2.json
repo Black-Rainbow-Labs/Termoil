@@ -1,0 +1,101 @@
+{
+  "$comment": "Telemetry contract v2 (task-3085 TDD section 5.1, built in task-3087/task-3115). Every app sender keeps a copy of this file and has a test that checks the bodies it builds against it. No content is ever collected: no file names, paths, prompts or error message text. Values of feature and kind come from fixed lists in each app's code.",
+  "schema": 2,
+  "transport": {
+    "native": "GA4 Measurement Protocol, POST https://www.google-analytics.com/mp/collect?measurement_id=<id>&api_secret=<secret>, at most 25 events in one request",
+    "web": "gtag.js events with the same names and parameters",
+    "validation": "https://www.google-analytics.com/debug/mp/collect validates a body and stores nothing"
+  },
+  "commonParameters": {
+    "app": {
+      "required": true,
+      "values": ["chordical-daw", "chordical-synthesizer", "chordical-pitch-perfectionist", "chordical-sheet-music", "unluminous", "termoil", "umbra"],
+      "description": "The product id from the ai-service analytics catalog. Reporting drops a row whose app does not belong to the property it arrived in."
+    },
+    "platform": {
+      "required": true,
+      "values": ["windows", "macos", "linux", "ios", "ipados", "web"],
+      "description": "Where the app runs. web means the app runs in a browser; the browser's operating system still arrives in GA4's operatingSystem."
+    },
+    "format": {
+      "required": true,
+      "values": ["standalone", "vst3", "clap", "au", "auv3", "browser", "cli"],
+      "description": "How the app is packaged for this run."
+    },
+    "schema": {
+      "required": true,
+      "values": [2],
+      "description": "The contract version, so reporting can tell old events from new."
+    }
+  },
+  "existingFields": {
+    "request": ["client_id"],
+    "event": ["session_id", "engagement_time_msec"],
+    "userProperties": ["app_version", "os", "arch"]
+  },
+  "events": {
+    "app_open": {
+      "parameters": {
+        "host": { "required": false, "description": "The host program for a plugin, such as Ableton Live. Plugins only." },
+        "launch": { "required": false, "values": ["interactive", "headless"], "description": "How the app was started. Umbra sends it." },
+        "install_age": { "required": true, "values": ["d0", "d1_6", "d7_29", "d30_plus"], "description": "Days since telemetry/id.txt was created." }
+      }
+    },
+    "app_heartbeat": { "parameters": {} },
+    "app_close": { "parameters": {} },
+    "panel_time": {
+      "parameters": {
+        "panel": { "required": true, "description": "A panel id from a fixed list in code." },
+        "seconds": { "required": true, "type": "integer" }
+      }
+    },
+    "tab_time": {
+      "parameters": {
+        "panel": { "required": true, "description": "A tab kind from a fixed list in code." },
+        "seconds": { "required": true, "type": "integer" }
+      }
+    },
+    "feature": {
+      "parameters": {
+        "category": { "required": true, "description": "The feature's group, from a fixed list in code, such as command, tool, action, midi, rpc, preset, provider_kind." },
+        "feature": { "required": true, "description": "An action id, command id or tool name from a fixed list in code. Never a value the user typed." },
+        "uses": { "required": true, "type": "integer", "minimum": 1, "description": "How many uses this event stands for. Senders batch uses." },
+        "errors": { "required": true, "type": "integer", "minimum": 0, "description": "How many of those uses ended in a failure the user saw (a dialog, a toast, or a failed agent tool result). A cancel is not an error." }
+      }
+    },
+    "feature_error": {
+      "parameters": {
+        "category": { "required": true },
+        "feature": { "required": true },
+        "kind": { "required": true, "values": ["io", "timeout", "invalid_input", "plugin_load", "render", "network", "internal"], "description": "A short code from a fixed list in the app's code. Never message text. An app may add codes to its own list; reporting stores any value." },
+        "uses": { "required": true, "type": "integer", "minimum": 1 }
+      }
+    },
+    "app_crash": {
+      "parameters": {
+        "uses": { "required": false, "type": "integer" },
+        "last_feature": { "required": false, "description": "Read from telemetry/breadcrumb.txt on the next start after a crash." },
+        "last_category": { "required": false },
+        "last_panel": { "required": false }
+      }
+    }
+  },
+  "breadcrumb": {
+    "file": "telemetry/breadcrumb.txt",
+    "holds": ["last_feature", "last_category", "last_panel"],
+    "writtenWhen": "a feature starts, at most once a second",
+    "readWhen": "the next start after a crash, which then sends app_crash with those values"
+  },
+  "senderRules": [
+    "feature and kind values come from fixed sets in code, never from user input.",
+    "A use counts as an error when the code path returns an error that reaches the user as a dialog, a toast, or a failed agent tool result. Cancel is not an error.",
+    "iOS apps also send when the app moves to the background.",
+    "Every sender has a settings switch for telemetry, on by default, and sends nothing when it is off.",
+    "Umbra sends nothing when CI is set, under its own evals, or when started by cargo, and honors UMBRA_TELEMETRY=off|on|debug."
+  ],
+  "ga4Registration": {
+    "eventDimensions": ["app", "platform", "format", "category", "feature", "panel", "launch", "host", "kind", "last_feature", "last_category", "last_panel", "install_age", "schema"],
+    "userDimensions": ["app_version", "os", "arch"],
+    "metrics": ["uses", "errors", "seconds"]
+  }
+}

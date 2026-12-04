@@ -116,8 +116,40 @@ anything, so only catalogue names are ever counted.
 
 | Event | Extra parameters |
 |---|---|
-| `app_open` | `launch` (`plain`, `folder`, `command`, `restore`), `renderer` (`gpu`, `cpu`), `theme` (a bundled theme name or `other`), `channel` (`stable`, `nightly`) |
+| `app_open` | `launch` (`interactive`, or `headless` for a `--headless` instance; contract v2's values), `start` (`plain`, `folder`, `command`, `headless`), `renderer` (`auto`, `gpu`, `cpu`), `theme` (a bundled theme name or `other`), `channel` (`stable`, `nightly`), `install_age` |
 | `app_close` | `most_windows`, `most_tabs`, `most_panes`: the largest number open at once during the process |
+
+### Telemetry contract v2 (task-3117)
+
+ai-service's `docs/telemetry-contract-v2.json` (TDD task-3085, section 5.1) is the definition every sender
+follows, and this repository keeps a copy at `docs/telemetry-contract-v2.json`. The unit test
+`every_event_body_follows_telemetry_contract_v2` builds a body for every event Termoil sends and checks it
+against that copy. When the contract changes in ai-service, copy the file again and run the test.
+
+- **Every event** carries `app: termoil`, `platform` (`windows`, `macos` or `linux`, from the target the
+  binary was built for), `format: standalone` and `schema: 2`. `payload::bodies` adds them, so no event
+  can be sent without them.
+- **`feature` has `errors`**: how many of the batched uses failed where somebody saw the failure. That is
+  an answer shown in the window (`App::answer_now`, and every answer of a job in `App::answer_later`), the
+  search bar's message (`gui/overlay.rs`), or a failed IPC response (`ipc_server::bridge`), which is what
+  `termoil +command`, a script and an agent's tool call receive. A keybinding whose failure is not shown
+  is not an error. Through IPC, a failure of `run-action` is counted against the action it named.
+- **`feature_error`** has `category`, `feature`, `kind` and `uses`. `kind` comes from
+  `telemetry::error_kind`, which reads only the `ActionError` variant and the action's name:
+  `invalid_input` (an unknown or bad argument, a pane that does not exist, a search with no pattern, a
+  configuration file that does not parse), `timeout`, `network` (the update actions) and `io` (a shell, a
+  file or a process that did not start). The error's text is never sent.
+- **`app_open` has `install_age`** (`d0`, `d1_6`, `d7_29`, `d30_plus`) from the creation time of
+  `telemetry/id.txt`, or its last change on a file system that keeps no creation time.
+- **`telemetry/breadcrumb.txt`** holds `feature`, `category` and `panel`, written by `note_action` when a
+  catalogue action starts, at most once a second. The panel is where the person last pressed a key or a
+  mouse button: `terminal`, or the overlay (`palette`, `search`, `hints`, `themes`, `settings`, `answer`).
+  The start after a crash reads it and sends `app_crash` with `last_feature`, `last_category` and
+  `last_panel`. Every value read back passes `clean_name`.
+- **A process cargo started sends nothing** (`Permission::Cargo`, `offBecause: cargo`), because `cargo run`
+  and `cargo test` set `CARGO` in what they start. `TERMOIL_TELEMETRY=on` or `debug` still allows it.
+- `tools/telemetry/validate-ga4.cjs` posts one body for each event to GA4's validation endpoint
+  (`/debug/mp/collect`, which stores nothing) and fails on any validation message.
 
 ### No frame clock
 
@@ -144,7 +176,7 @@ program the update check uses: `update::fetch::post_json` sends the body on curl
   number; the GA4 limits are constants because they are Google's). The settings view shows both, because
   it lists every key in the schema. A configuration reload turns telemetry on or off from that moment.
 - `telemetry-status` in the catalogue: prints whether it is on, why it is off when it is (`setting`,
-  `environment`, `headless`, `benchmark`, `not started`), the client id, requests posted and failed, rows
+  `environment`, `headless`, `benchmark`, `cargo`, `not started`), the client id, requests posted and failed, rows
   waiting, and the last failure. `--flush true` sends what is waiting now, which is how the end to end
   check is driven without waiting twenty minutes. It is a `termoil +telemetry-status` command, an MCP tool,
   and a palette entry, generated from the catalogue like every other action.
@@ -154,8 +186,9 @@ program the update check uses: `update::fetch::post_json` sends the body on curl
 
 ### Files
 
-The data folder's `telemetry/` holds `id.txt`, `spool.jsonl` (bodies not yet posted) and `crashes.txt`
-(how many crash reports `crashes/` held at the last start; more means `app_crash`). One Termoil process
+The data folder's `telemetry/` holds `id.txt`, `spool.jsonl` (bodies not yet posted), `crashes.txt`
+(how many crash reports `crashes/` held at the last start; more means `app_crash`) and `breadcrumb.txt`
+(the last feature, category and panel). One Termoil process
 serves every window on a socket, so one spool per data folder is enough: a starting process claims it by
 renaming it to `sending-<pid>.jsonl`, and a `sending-` file whose process is no longer running is claimed
 again.
@@ -166,6 +199,7 @@ again.
 | `crates/termoil-app/src/telemetry/activity.rs` | `Activity`: open, focused and active time from events |
 | `crates/termoil-app/src/telemetry/payload.rs` | GA4 bodies and their limits; pure |
 | `crates/termoil-app/src/telemetry/sender.rs` | the thread, the spool, `telemetry-status` |
+| `crates/termoil-app/src/telemetry/breadcrumb.rs` | `breadcrumb.txt`, written when a feature starts and read after a crash |
 | `crates/termoil-app/src/telemetry/tests.rs` | the unit tests |
 
 ## 5. Chordical

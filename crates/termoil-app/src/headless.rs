@@ -60,7 +60,8 @@ pub fn run(
     }
     drop(tx);
     let env = crate::telemetry::environment();
-    let permission = crate::telemetry::Permission::for_the_binary(true, false, env.as_deref());
+    let permission =
+        crate::telemetry::Permission::for_the_binary(true, false, crate::telemetry::started_by_cargo(), env.as_deref());
     crate::telemetry::start(&app.config, permission, "headless");
     if let Some((cwd, command)) = first_window {
         crate::actions::new_window(&mut app, cwd, command.as_deref()).map_err(|e| e.to_string())?;

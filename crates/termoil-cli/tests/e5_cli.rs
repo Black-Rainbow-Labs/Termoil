@@ -721,6 +721,36 @@ fn received(bodies: &std::sync::Mutex<Vec<Value>>) -> Vec<(String, String)> {
     out
 }
 
+/// The parameters of the first `name` event whose `feature` is `feature` (any, when `feature` is empty).
+fn event(bodies: &std::sync::Mutex<Vec<Value>>, name: &str, feature: &str) -> Option<Value> {
+    let bodies = bodies.lock().unwrap();
+    let mut events = bodies.iter().flat_map(|b| b["events"].as_array().cloned().unwrap_or_default());
+    events
+        .find(|e| e["name"] == name && (feature.is_empty() || e["params"]["feature"] == feature))
+        .map(|e| e["params"].clone())
+}
+
+/// Checks every event received carries telemetry contract v2's common parameters (`docs/telemetry-contract-v2.json`).
+fn assert_contract_v2(bodies: &std::sync::Mutex<Vec<Value>>) {
+    let platform = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    for body in bodies.lock().unwrap().iter() {
+        for e in body["events"].as_array().into_iter().flatten() {
+            let p = &e["params"];
+            assert_eq!(
+                (p["app"].as_str(), p["platform"].as_str(), p["format"].as_str(), p["schema"].as_u64()),
+                (Some("termoil"), Some(platform), Some("standalone"), Some(2)),
+                "{e}"
+            );
+        }
+    }
+}
+
 /// Waits for the instance to exit after `quit`, so its closing request has been made.
 fn quit_and_wait(mut inst: Instance) {
     let _ = inst.cli(&["+run-action", "--name", "quit"]);
@@ -740,6 +770,10 @@ fn e5_telemetry_sends_counts_to_the_collector_and_nothing_when_off() {
     let pane = inst.json(&["+new-tab"])["pane"].as_u64().unwrap().to_string();
     inst.ok(&["+wait-prompt", "--pane", &pane, "--timeout", "30"]);
     inst.ok(&["+version"]);
+    // A failure the caller sees: there is no search to step through (TDD task-3085 section 7, test 11).
+    let args = format!("{{\"pane\":{pane}}}");
+    let failed = inst.cli(&["+run-action", "--name", "search-next", "--args", &args]);
+    assert_ne!(failed.status.code(), Some(0), "{}", String::from_utf8_lossy(&failed.stdout));
     let status = inst.json(&["+telemetry-status", "--flush", "true"]);
     assert_eq!(status["enabled"].as_bool(), Some(true), "{status}");
     assert!(status["posted"].as_u64() >= Some(1) && status["failed"].as_u64() == Some(0), "{status}");
@@ -754,6 +788,14 @@ fn e5_telemetry_sends_counts_to_the_collector_and_nothing_when_off() {
     ] {
         assert!(got.iter().any(|(e, f)| e == want.0 && f == want.1), "{want:?} was not sent: {got:?}");
     }
+    let search = event(&bodies, "feature", "search-next")
+        .unwrap_or_else(|| panic!("no feature row for search-next: {:?}", received(&bodies)));
+    assert_eq!((search["uses"].as_u64(), search["errors"].as_u64()), (Some(1), Some(1)), "{search}");
+    let failure = event(&bodies, "feature_error", "search-next").expect("no feature_error for search-next");
+    assert_eq!((failure["kind"].as_str(), failure["uses"].as_u64()), (Some("invalid_input"), Some(1)), "{failure}");
+    let tab = event(&bodies, "feature", "new-tab").unwrap();
+    assert_eq!(tab["errors"].as_u64(), Some(0), "{tab}");
+    assert_contract_v2(&bodies);
     let id = std::fs::read_to_string(dir.join("data/telemetry/id.txt")).unwrap();
     assert!(id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()), "client id {id:?}");
     for body in bodies.lock().unwrap().iter() {
@@ -761,6 +803,36 @@ fn e5_telemetry_sends_counts_to_the_collector_and_nothing_when_off() {
         assert!(!body.to_string().contains(dir.to_string_lossy().as_ref()), "a path was sent: {body}");
     }
     bodies.lock().unwrap().clear();
+    // A crash (TDD task-3085 section 7, test 10): a crash report the last start did not count, and the
+    // breadcrumb the crashed process left. The next start sends app_crash with the breadcrumb in it.
+    std::fs::create_dir_all(dir.join("data/crashes")).unwrap();
+    std::fs::write(dir.join("data/crashes/crash-e5.txt"), "e5").unwrap();
+    std::fs::write(
+        dir.join("data/telemetry/breadcrumb.txt"),
+        "feature=split-right
+category=action
+panel=palette
+",
+    )
+    .unwrap();
+    let inst = Instance::start_with(dir.clone(), "telemetry-crash", config_text(1_000_000), &env);
+    inst.json(&["+telemetry-status", "--flush", "true"]);
+    quit_and_wait(inst);
+    let crash = event(&bodies, "app_crash", "").expect("no app_crash after a crash");
+    assert_eq!(crash["last_feature"].as_str(), Some("split-right"), "{crash}");
+    assert_eq!((crash["last_category"].as_str(), crash["last_panel"].as_str()), (Some("action"), Some("palette")));
+    let open = event(&bodies, "app_open", "").unwrap();
+    assert_eq!((open["launch"].as_str(), open["install_age"].as_str()), (Some("headless"), Some("d0")), "{open}");
+    assert_contract_v2(&bodies);
+    bodies.lock().unwrap().clear();
+    // A process cargo started, with nothing in TERMOIL_TELEMETRY, sends nothing (test 12).
+    let cargo = [("TERMOIL_TELEMETRY", ""), ("CARGO", "cargo"), ("TERMOIL_TELEMETRY_URL", url.as_str())];
+    let inst = Instance::start_with(dir.clone(), "telemetry-cargo", config_text(1_000_000), &cargo);
+    inst.ok(&["+new-tab"]);
+    let status = inst.json(&["+telemetry-status", "--flush", "true"]);
+    assert_eq!((status["enabled"].as_bool(), status["offBecause"].as_str()), (Some(false), Some("cargo")));
+    quit_and_wait(inst);
+    assert!(bodies.lock().unwrap().is_empty(), "a cargo started process sent: {:?}", received(&bodies));
     let off = format!(
         "{}
 [telemetry]

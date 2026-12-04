@@ -176,7 +176,12 @@ pub fn run(
     match Gui::new(&event_loop, config, config_path, socket, cwd, command)? {
         Some(mut gui) => {
             let env = crate::telemetry::environment();
-            let permission = crate::telemetry::Permission::for_the_binary(false, bench.is_some(), env.as_deref());
+            let permission = crate::telemetry::Permission::for_the_binary(
+                false,
+                bench.is_some(),
+                crate::telemetry::started_by_cargo(),
+                env.as_deref(),
+            );
             let launch = crate::telemetry::launch_kind(cwd_given, command_given);
             crate::telemetry::start(&gui.app.config, permission, launch);
             gui.bench = bench;

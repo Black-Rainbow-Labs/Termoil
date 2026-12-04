@@ -251,7 +251,7 @@ fn events_since_the_last(schedule: &mut Schedule, now: Instant) -> Vec<Value> {
     if let Some(opening) = schedule.opening.take() {
         events.push(payload::app_open(&opening));
         if opening.crashed {
-            events.push(payload::event("app_crash", json!({ "uses": 1 })));
+            events.push(payload::app_crash(opening.last.as_ref()));
         }
     }
     let engaged = super::with_activity(|a| a.take_engagement(now)).unwrap_or_default();
@@ -267,9 +267,11 @@ fn send_now(target: &Target, schedule: &mut Schedule, status: &Mutex<Status>) {
     let now = Instant::now();
     schedule.last_send = now;
     let mut events = events_since_the_last(schedule, now);
+    let (failures, failures_left) = payload::failure_rows(super::take_failures(), payload::MOST_EVENTS - events.len());
+    events.extend(failures);
     let (rows, left) = payload::feature_rows(super::take_tally(), payload::MOST_EVENTS - events.len());
     events.extend(rows);
-    super::put_back(left);
+    super::put_back(left, failures_left);
     for body in payload::bodies(&schedule.context, events, payload::now_micros()) {
         if schedule.requests >= MOST_REQUESTS {
             break;
@@ -292,6 +294,8 @@ fn close_now(target: &Target, schedule: &mut Schedule, status: &Mutex<Status>) {
     let (open, focused, active) = super::with_activity(|a| a.totals(now)).unwrap_or_default();
     let totals = (open.as_secs(), focused.as_secs(), active.as_secs());
     events.push(payload::app_close(totals, super::peaks()));
+    let (failures, _) = payload::failure_rows(super::take_failures(), payload::MOST_EVENTS);
+    events.extend(failures);
     let (rows, _) = payload::feature_rows(super::take_tally(), payload::MOST_EVENTS * 2);
     events.extend(rows);
     let bodies = payload::bodies(&schedule.context, events, payload::now_micros());

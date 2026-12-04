@@ -484,19 +484,26 @@ impl App {
         asked: crate::answer::Asked,
     ) {
         let show = crate::answer::shows_result(action) || (result.is_err() && asked == crate::answer::Asked::Palette);
+        if show && let Err(e) = result {
+            crate::telemetry::note_failure(action, e);
+        }
         if show {
             self.effects.push(Effect::ShowAnswer(crate::answer::describe(window, action, result)));
         }
     }
 
     /// Queues the waiting answer for a job and returns what the job calls with its result: it describes
-    /// the result and sends it through `answers`.
+    /// the result and sends it through `answers`, and counts a failure for telemetry, since the person is
+    /// shown it.
     fn answer_later(
         &mut self, window: Option<WinId>, action: &str,
     ) -> impl FnOnce(Result<Value, ActionError>) + Send + 'static {
         self.effects.push(Effect::ShowAnswer(crate::answer::waiting(window, action)));
         let (sink, action) = (self.answers.clone(), action.to_string());
         move |result| {
+            if let Err(e) = &result {
+                crate::telemetry::note_failure(&action, e);
+            }
             if let Some(sink) = sink {
                 sink(crate::answer::describe(window, &action, &result));
             }

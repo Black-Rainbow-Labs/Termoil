@@ -255,6 +255,20 @@ pub(crate) fn typed(ev: &KeyEvent) -> Option<&str> {
     ev.text.as_deref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
 }
 
+impl Overlay {
+    /// The panel name telemetry records for this overlay, one of `telemetry::PANELS`.
+    pub fn panel_name(&self) -> &'static str {
+        match self {
+            Overlay::Palette(_) => "palette",
+            Overlay::Search(_) => "search",
+            Overlay::Hints(_) => "hints",
+            Overlay::Themes(_) => "themes",
+            Overlay::Settings(_) => "settings",
+            Overlay::Answer(_) => "answer",
+        }
+    }
+}
+
 /// Handles a key in an overlay.
 pub fn key(ov: &mut Overlay, app: &mut App, ev: &KeyEvent) -> After {
     match ov {
@@ -631,7 +645,10 @@ fn run_search(s: &mut SearchUi, app: &mut App, action: &str, with_pattern: bool)
             s.found = v.get("found").and_then(Value::as_bool);
             s.error = None;
         }
-        crate::app::Outcome::Done(Err(e)) => s.error = Some(e.to_string()),
+        crate::app::Outcome::Done(Err(e)) => {
+            crate::telemetry::note_failure(action, &e);
+            s.error = Some(e.to_string());
+        }
         crate::app::Outcome::Wait(..) | crate::app::Outcome::Later(_) => {}
     }
 }
