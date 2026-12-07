@@ -8,6 +8,10 @@ use std::io::Write;
 pub fn install() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // The place, never the message, for the next start's `app_crash` (task-3270).
+        if let (Some(at), Some(folder)) = (info.location(), crate::telemetry::folder()) {
+            crate::telemetry::crashes::write_location(&folder, at.file(), at.line());
+        }
         if let Some(path) = write_report(&info.to_string()) {
             eprintln!("termoil: crash report written to {}", path.display());
         }

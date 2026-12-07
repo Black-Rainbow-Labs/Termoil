@@ -85,6 +85,19 @@ impl Painter {
         }
     }
 
+    /// Configures the GPU surface again so the next frame is drawn in full, after the window was
+    /// hidden or moved to another display (task-3270). The CPU renderer needs nothing.
+    pub fn reconfigure(&mut self) {
+        if let Painter::Gpu(r) = self {
+            r.reconfigure();
+        }
+    }
+
+    /// True when the GPU device this painter draws on was lost.
+    pub fn gpu_lost(&self) -> bool {
+        matches!(self, Painter::Gpu(r) if r.device_lost())
+    }
+
     /// Turns glyph hinting on or off (`font.hinting`).
     pub fn set_hinting(&mut self, on: bool) {
         match self {
@@ -151,6 +164,14 @@ fn cpu_painter(
     let mut p = Painter::Cpu { renderer, surface };
     p.resize(width, height);
     Ok(p)
+}
+
+/// The CPU painter a window switches to when its GPU device was lost (task-3270).
+///
+/// @param window - the window to draw on
+pub fn cpu_fallback(window: &Arc<Window>) -> Result<Painter, String> {
+    let size = window.inner_size();
+    cpu_painter(window, size.width, size.height, None)
 }
 
 /// Builds the GPU renderer for a window on a background thread, on the shared device, and asks

@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use super::breadcrumb::Breadcrumb;
 use super::{Count, FailureKey, Key, Opening, Peaks};
 
 /// The most events one request may carry.
@@ -108,13 +107,16 @@ pub fn app_open(opening: &Opening) -> Value {
     )
 }
 
-/// The `app_crash` event, sent by the start after a crash, with what the crashed process was doing when it
-/// left a breadcrumb.
+/// The `app_crash` event, sent by the start after a crash: `kind` is `panic` or `native`, `crash_location`
+/// the panic's `file:line`, and the breadcrumb says what the crashed process was doing (task-3270).
 ///
-/// @param last - the breadcrumb the crashed process left, when it left one
-pub fn app_crash(last: Option<&Breadcrumb>) -> Value {
-    let mut params = json!({ "uses": 1 });
-    if let Some(last) = last {
+/// @param crash - how the last process ended
+pub fn app_crash(crash: &super::crashes::Crash) -> Value {
+    let mut params = json!({ "uses": 1, "kind": crash.kind });
+    if let Some(location) = &crash.location {
+        params["crash_location"] = json!(location);
+    }
+    if let Some(last) = &crash.last {
         params["last_feature"] = json!(last.feature);
         params["last_category"] = json!(last.category);
         params["last_panel"] = json!(last.panel);

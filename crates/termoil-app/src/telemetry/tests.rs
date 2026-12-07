@@ -290,12 +290,15 @@ fn opening_after_a_crash() -> Opening {
         theme: "other".into(),
         channel: "nightly",
         first_run: false,
-        crashed: true,
         install_age: age_bucket(8),
-        last: Some(breadcrumb::Breadcrumb {
-            feature: "split-right".into(),
-            category: "action".into(),
-            panel: "palette".into(),
+        crash: Some(crashes::Crash {
+            kind: "panic",
+            location: Some("crates/termoil-render/src/gpu.rs:575".into()),
+            last: Some(breadcrumb::Breadcrumb {
+                feature: "split-right".into(),
+                category: "action".into(),
+                panel: "palette".into(),
+            }),
         }),
     }
 }
@@ -309,7 +312,7 @@ fn every_event() -> Vec<Value> {
     let opening = opening_after_a_crash();
     let mut events = vec![
         payload::app_open(&opening),
-        payload::app_crash(opening.last.as_ref()),
+        payload::app_crash(opening.crash.as_ref().unwrap()),
         payload::heartbeat(1500),
         payload::app_close((60, 50, 40), Peaks { windows: 1, tabs: 2, panes: 3 }),
     ];
@@ -438,7 +441,7 @@ fn the_start_after_a_crash_sends_the_breadcrumb_in_app_crash() {
     assert!(crashed_since_last_start(&crashes, &scratch.0));
     let last = breadcrumb::read(&scratch.0);
     assert_eq!(last.as_ref(), Some(&crumb));
-    let crash = payload::app_crash(last.as_ref());
+    let crash = payload::app_crash(&crashes::Crash { kind: "panic", location: None, last });
     assert_eq!(crash["name"].as_str(), Some("app_crash"));
     assert_eq!(crash["params"]["last_feature"].as_str(), Some("split-right"));
     assert_eq!(crash["params"]["last_category"].as_str(), Some("action"));
@@ -506,4 +509,107 @@ fn write_one_body_for_each_event() {
         .map(|b| format!("{b}\n"))
         .collect();
     std::fs::write(path, lines).unwrap();
+}
+
+// task-3270: the crash's kind and location, and native crashes.
+
+/// Set in the child process of `a_panic_in_a_child_process_is_sent_with_its_location_and_breadcrumb`.
+const CRASH_CHILD: &str = "TERMOIL_TEST_CRASH_CHILD";
+
+/// The child half of the test below: does nothing unless [`CRASH_CHILD`] names a telemetry folder, and then
+/// starts like Termoil does (lock, breadcrumb, panic hook) and panics.
+#[test]
+fn crash_child_process() {
+    let Some(folder) = std::env::var_os(CRASH_CHILD).map(std::path::PathBuf::from) else { return };
+    crashes::mark_running(&folder, std::process::id());
+    breadcrumb::set_folder(folder.clone());
+    breadcrumb::note("action", "split-right", "palette");
+    crate::crash::install();
+    panic!("the crash test's panic");
+}
+
+/// TDD section 7, test 10, end to end: a process that panics leaves a report, its location and its
+/// breadcrumb, and the next start sends `app_crash` with `kind` `panic`, `last_feature` and `crash_location`.
+#[test]
+fn a_panic_in_a_child_process_is_sent_with_its_location_and_breadcrumb() {
+    let scratch = Scratch::new("child-panic");
+    let folder = scratch.0.join("telemetry");
+    let crashes_dir = scratch.0.join("crashes");
+    assert!(!crashed_since_last_start(&crashes_dir, &folder), "nothing before the child runs");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "telemetry::tests::crash_child_process", "--test-threads", "1", "--nocapture"])
+        .env(CRASH_CHILD, &folder)
+        .env("TERMOIL_DATA_DIR", &scratch.0)
+        .output()
+        .unwrap();
+    assert!(!status.status.success(), "the child panicked");
+    // The next start.
+    let panicked = crashed_since_last_start(&crashes_dir, &folder);
+    assert!(panicked, "the child wrote a crash report");
+    let crash = crashes::previous_crash(panicked, &folder, std::process::id(), |_| false).expect("a crash");
+    let event = payload::app_crash(&crash);
+    assert_eq!(event["params"]["kind"].as_str(), Some("panic"));
+    assert_eq!(event["params"]["last_feature"].as_str(), Some("split-right"));
+    let location = event["params"]["crash_location"].as_str().unwrap_or_default();
+    assert!(location.starts_with("crates/termoil-app/src/telemetry/tests.rs:"), "{location}");
+    assert!(!folder.join(crashes::LOCATION_FILE).exists(), "the location is sent once");
+    assert!(crashes::previous_crash(false, &folder, std::process::id(), |_| false).is_none(), "and only once");
+}
+
+#[test]
+fn a_lock_left_by_a_process_that_has_gone_is_a_native_crash() {
+    let scratch = Scratch::new("native");
+    let folder = &scratch.0;
+    std::fs::write(folder.join("running-4294967294.lock"), "").unwrap();
+    std::fs::write(folder.join("running-77.lock"), "").unwrap();
+    let crash = crashes::previous_crash(false, folder, 1, |pid| pid == 77).expect("a native crash");
+    assert_eq!(crash.kind, "native");
+    assert_eq!(crash.location, None);
+    assert!(!folder.join("running-4294967294.lock").exists(), "the gone process's lock is removed");
+    assert!(folder.join("running-77.lock").exists(), "a running process's lock stays");
+    assert!(crashes::previous_crash(false, folder, 1, |pid| pid == 77).is_none(), "counted once");
+    assert_eq!(payload::app_crash(&crash)["params"]["kind"].as_str(), Some("native"));
+}
+
+#[test]
+fn a_clean_exit_leaves_no_lock() {
+    let scratch = Scratch::new("clean-exit");
+    crashes::mark_running(&scratch.0, 4294967293);
+    assert!(scratch.0.join("running-4294967293.lock").exists());
+    crashes::clean_exit();
+    assert!(!scratch.0.join("running-4294967293.lock").exists());
+    assert!(crashes::previous_crash(false, &scratch.0, 1, |_| false).is_none());
+}
+
+#[test]
+fn a_crash_location_never_holds_a_folder_on_the_machine() {
+    assert_eq!(crashes::location_name("crates/termoil-render/src/gpu.rs", 575), "crates/termoil-render/src/gpu.rs:575");
+    let registry =
+        "/Users/someone/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/backend/wgpu_core.rs";
+    assert_eq!(crashes::location_name(registry, 694), "wgpu-30.0.2/src/backend/wgpu_core.rs:694");
+    let windows = "C:\\Users\\someone\\.cargo\\registry\\src\\index.crates.io-x\\vello_gpu-0.0.4\\src\\lib.rs";
+    assert_eq!(crashes::location_name(windows, 9), "vello_gpu-0.0.4/src/lib.rs:9");
+    assert_eq!(crashes::location_name("/rustc/abc123/library/core/src/option.rs", 2), "library/core/src/option.rs:2");
+    assert_eq!(crashes::location_name("/home/someone/private/thing.rs", 3), "thing.rs:3");
+    assert_eq!(crashes::location_name("/home/some one/odd name.rs", 3), "other");
+    assert!(crashes::location_name(&format!("crates/{}.rs", "a".repeat(300)), 12345).len() <= 100);
+}
+
+#[test]
+fn a_location_file_edited_to_hold_a_message_sends_nothing() {
+    let scratch = Scratch::new("location-edit");
+    std::fs::write(scratch.0.join(crashes::LOCATION_FILE), "called unwrap on C:\\secret").unwrap();
+    assert_eq!(crashes::take_location(&scratch.0), None);
+}
+
+/// task-3270: the key that opens the palette is noted before the palette opens, so the panel is written
+/// again when it changes.
+#[test]
+fn moving_to_another_panel_updates_the_breadcrumb() {
+    let scratch = Scratch::new("panel");
+    breadcrumb::set_folder(scratch.0.clone());
+    breadcrumb::note("action", "command-palette", "terminal");
+    breadcrumb::note_panel("palette");
+    let crumb = breadcrumb::read(&scratch.0).expect("a breadcrumb");
+    assert_eq!((crumb.feature.as_str(), crumb.panel.as_str()), ("command-palette", "palette"));
 }

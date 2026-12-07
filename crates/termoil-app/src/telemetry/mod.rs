@@ -12,6 +12,7 @@
 //! - [`sender`] is the thread that decides when to send, posts through curl, and keeps the spool.
 //! - [`breadcrumb`] keeps the last feature, category and panel on disk, so the start after a crash can say
 //!   what was being used.
+//! - [`crashes`] tells a panic from a native crash and keeps the panic's `file:line` (task-3270).
 //!
 //! Every event follows telemetry contract v2 (`docs/telemetry-contract-v2.json`, task-3117): `app`,
 //! `platform`, `format` and `schema` on every event, `errors` on `feature`, `feature_error`, `install_age`
@@ -19,6 +20,7 @@
 
 pub mod activity;
 pub mod breadcrumb;
+pub mod crashes;
 pub mod payload;
 pub mod sender;
 
@@ -219,7 +221,10 @@ pub fn error_kind(action: &str, error: &termoil_protocol::ActionError) -> &'stat
 /// @param name - the panel's name
 pub fn set_panel(name: &str) {
     let index = PANELS.iter().position(|p| *p == name).unwrap_or(0);
-    PANEL.store(index as u8, Ordering::Relaxed);
+    let before = PANEL.swap(index as u8, Ordering::Relaxed);
+    if before != index as u8 && is_on() {
+        breadcrumb::note_panel(panel());
+    }
 }
 
 /// The panel the person was last in.
@@ -489,11 +494,10 @@ pub struct Opening {
     /// `stable` or `nightly`.
     pub channel: &'static str,
     pub first_run: bool,
-    pub crashed: bool,
     /// `d0`, `d1_6`, `d7_29` or `d30_plus` ([`install_age`]).
     pub install_age: &'static str,
-    /// The breadcrumb the crashed process left, sent in `app_crash` when `crashed` is true.
-    pub last: Option<breadcrumb::Breadcrumb>,
+    /// How the last process ended when it crashed, sent as `app_crash`.
+    pub crash: Option<crashes::Crash>,
 }
 
 /// The `launch` value for the arguments a window was started with.
@@ -532,16 +536,18 @@ pub fn start(config: &crate::config::Config, permission: Permission, launch: &'s
     }
     let Some(folder) = folder() else { return };
     let (client, first_run) = client_id(&folder);
-    let crashed = crate::paths::data_dir().is_some_and(|d| crashed_since_last_start(&d.join("crashes"), &folder));
+    let panicked = crate::paths::data_dir().is_some_and(|d| crashed_since_last_start(&d.join("crashes"), &folder));
+    let pid = std::process::id();
+    let crash = crashes::previous_crash(panicked, &folder, pid, crate::update::apply::is_running);
+    crashes::mark_running(&folder, pid);
     let opening = Opening {
         launch,
         renderer: renderer_name(config),
         theme: theme_name(&config.theme.name),
         channel: crate::update::channel_name(config.updates.channel),
         first_run,
-        crashed,
         install_age: install_age(&folder, std::time::SystemTime::now()),
-        last: if crashed { breadcrumb::read(&folder) } else { None },
+        crash,
     };
     breadcrumb::set_folder(folder.clone());
     if let Ok(mut clock) = ACTIVITY.lock() {
@@ -583,6 +589,7 @@ pub fn configure(config: &crate::config::Config) {
 ///
 /// @param wait - the longest the process waits for the network
 pub fn close(wait: Duration) {
+    crashes::clean_exit();
     sender::close(wait);
 }
 

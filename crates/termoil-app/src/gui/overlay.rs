@@ -640,7 +640,11 @@ fn run_search(s: &mut SearchUi, app: &mut App, action: &str, with_pattern: bool)
         args.insert("pattern".into(), Value::String(s.query.clone()));
         args.insert("case-sensitive".into(), Value::Bool(s.case_sensitive));
     }
-    match app.run_action(&ActionCall { action: action.into(), args }) {
+    let outcome = match app.run_action(&ActionCall { action: action.into(), args }) {
+        crate::app::Outcome::Done(r) => crate::app::Outcome::Done(crate::view::for_a_person(action, r)),
+        other => other,
+    };
+    match outcome {
         crate::app::Outcome::Done(Ok(v)) => {
             s.found = v.get("found").and_then(Value::as_bool);
             s.error = None;

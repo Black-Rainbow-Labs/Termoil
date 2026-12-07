@@ -438,6 +438,11 @@ impl WinState {
         self.paint_held_until = None;
         let had_shader_error = self.shader.error.is_some();
         self.take_gpu();
+        self.leave_lost_gpu();
+        if self.focused {
+            // Every overlay change is followed by a draw, so the panel is current when a crash reads it.
+            crate::telemetry::set_panel(self.overlay.as_ref().map_or("terminal", |o| o.panel_name()));
+        }
         if had_shader_error != self.shader.error.is_some() {
             self.relayout(app);
         }
@@ -644,6 +649,22 @@ impl WinState {
             self.ime_allowed = true;
             self.window.set_ime_allowed(true);
             crate::gui::phase("ime_allowed");
+        }
+    }
+
+    /// Switches to the CPU renderer when the GPU device was lost (a driver reset, or sleep and
+    /// wake on some Macs), so the window keeps drawing (task-3270). Shaders stop until restart.
+    fn leave_lost_gpu(&mut self) {
+        if !self.painter.gpu_lost() {
+            return;
+        }
+        match crate::gui::paint::cpu_fallback(&self.window) {
+            Ok(mut cpu) => {
+                cpu.set_hinting(self.hinting);
+                self.painter = cpu;
+                eprintln!("termoil: the GPU device was lost; drawing on the CPU renderer");
+            }
+            Err(e) => eprintln!("termoil: the GPU device was lost and the CPU renderer did not start: {e}"),
         }
     }
 

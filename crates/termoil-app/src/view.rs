@@ -382,12 +382,31 @@ pub fn search_action(app: &mut App, name: &str, args: &Map<String, Value>) -> Ou
     Outcome::Done(r)
 }
 
+/// The failure of `search-next` and `search-previous` when no search is running. Over the CLI or IPC it
+/// tells an agent what to run first.
+pub const NO_SEARCH: &str = "no search is active; run search with --pattern first";
+
+/// A result as a person should get it. `search-next` or `search-previous` from a key or the palette with no
+/// search running does nothing and shows nothing: `{"found":false,"active":false}` instead of the error the
+/// CLI and IPC return (task-3270). Every other result is unchanged.
+///
+/// @param action - the action's catalogue name
+/// @param result - what the action returned
+pub fn for_a_person(action: &str, result: Result<Value, ActionError>) -> Result<Value, ActionError> {
+    match result {
+        Err(ActionError::Failed(m)) if m == NO_SEARCH && matches!(action, "search-next" | "search-previous") => {
+            Ok(json!({ "found": false, "active": false }))
+        }
+        other => other,
+    }
+}
+
 /// Moves to the next match above (`backward`) or below the current one, selecting it and scrolling
 /// it into view. A new search starts from the bottom and goes up, the way terminals search.
 fn search_step(app: &mut App, pane: PaneId, backward: bool) -> Result<Value, ActionError> {
     let p = app.panes.get_mut(&pane).expect("pane checked");
     let Some(search) = p.search.clone() else {
-        return Err(ActionError::Failed("no search is active; run search with --pattern first".into()));
+        return Err(ActionError::Failed(NO_SEARCH.into()));
     };
     let re = compile(&search.pattern, search.case_sensitive)
         .map_err(|e| ActionError::BadArgs(format!("bad pattern: {e}")))?;

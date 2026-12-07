@@ -26,6 +26,9 @@ pub struct Breadcrumb {
 static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// When the file was last written.
 static LAST_WRITE: Mutex<Option<Instant>> = Mutex::new(None);
+/// What the file holds, or would hold if the last note had not come too soon after a write.
+static CURRENT: Mutex<Breadcrumb> =
+    Mutex::new(Breadcrumb { feature: String::new(), category: String::new(), panel: String::new() });
 
 /// Sets the folder the breadcrumb is written to.
 ///
@@ -45,12 +48,32 @@ pub fn note(category: &str, feature: &str, panel: &str) {
     let Some(folder) = FOLDER.lock().ok().and_then(|f| f.clone()) else { return };
     let now = Instant::now();
     let Ok(mut last) = LAST_WRITE.lock() else { return };
+    let crumb = Breadcrumb { feature: feature.into(), category: category.into(), panel: panel.into() };
+    if let Ok(mut current) = CURRENT.lock() {
+        *current = crumb.clone();
+    }
     if last.is_some_and(|at| now.duration_since(at) < EVERY) {
         return;
     }
     *last = Some(now);
-    let crumb = Breadcrumb { feature: feature.into(), category: category.into(), panel: panel.into() };
     write(&folder, &crumb);
+}
+
+/// Records that the person moved to another panel, keeping the last feature, and writes the file. The
+/// keys and clicks that call `note` come before the panel they open, so without this the file named the
+/// panel the person had left (task-3270). Panels change at the pace of a person, so this is not throttled.
+///
+/// @param panel - the panel the person is in now
+pub fn note_panel(panel: &str) {
+    let Some(folder) = FOLDER.lock().ok().and_then(|f| f.clone()) else { return };
+    let Ok(mut current) = CURRENT.lock() else { return };
+    if current.panel == panel {
+        return;
+    }
+    current.panel = panel.into();
+    if !current.feature.is_empty() {
+        write(&folder, &current);
+    }
 }
 
 /// Writes the breadcrumb file.

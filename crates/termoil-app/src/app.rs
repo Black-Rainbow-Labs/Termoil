@@ -461,6 +461,7 @@ impl App {
         let window = self.model.focused_index().map(|wi| self.model.windows[wi].id);
         match self.run_action(call) {
             Outcome::Done(result) => {
+                let result = crate::view::for_a_person(&call.action, result);
                 self.answer_now(window, &call.action, &result, asked);
                 result
             }
@@ -614,6 +615,45 @@ mod tests {
         assert_eq!(split_command(r#"cmd /c "echo hi" x"#), vec!["cmd", "/c", "echo hi", "x"]);
         assert_eq!(split_command("  "), Vec::<String>::new());
         assert_eq!(split_command(r#""""#), vec![""]);
+    }
+
+    /// An App with one window and one pane running a quiet shell, and the pane's id.
+    fn app_with_a_pane() -> (App, u64) {
+        let wakers: WakerFactory = Box::new(|_| std::sync::Arc::new(|| {}));
+        let clipboard = Box::new(crate::app::MemoryClipboard::default());
+        let mut app = App::new(Config::default(), PathBuf::from("termoil-test.toml"), clipboard, wakers);
+        let command = if cfg!(windows) { "cmd /c pause" } else { "sleep 30" };
+        let opened = crate::actions::new_window(&mut app, None, Some(command)).expect("a window");
+        (app, opened["pane"].as_u64().expect("a pane"))
+    }
+
+    /// task-3270: `search-next` with no search running.
+    fn search_next(pane: u64) -> ActionCall {
+        let mut args = Map::new();
+        args.insert("pane".into(), pane.into());
+        ActionCall { action: "search-next".into(), args }
+    }
+
+    #[test]
+    fn search_next_with_no_search_does_nothing_for_a_person() {
+        let (mut app, pane) = app_with_a_pane();
+        for asked in [crate::answer::Asked::Binding, crate::answer::Asked::Palette] {
+            app.effects.clear();
+            let r = app.run_for_person(&search_next(pane), asked);
+            assert_eq!(r, Ok(serde_json::json!({ "found": false, "active": false })), "{asked:?}");
+            assert!(!app.effects.iter().any(|e| matches!(e, Effect::ShowAnswer(_))), "nothing is shown: {asked:?}");
+        }
+        app.close_pane(pane);
+    }
+
+    #[test]
+    fn search_next_with_no_search_is_an_error_over_the_cli_and_ipc() {
+        let (mut app, pane) = app_with_a_pane();
+        match app.run_action(&search_next(pane)) {
+            Outcome::Done(Err(ActionError::Failed(m))) => assert_eq!(m, crate::view::NO_SEARCH),
+            _ => panic!("the CLI and IPC get the error"),
+        }
+        app.close_pane(pane);
     }
 
     #[test]

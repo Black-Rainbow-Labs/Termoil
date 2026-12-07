@@ -250,8 +250,8 @@ fn events_since_the_last(schedule: &mut Schedule, now: Instant) -> Vec<Value> {
     let mut events = Vec::new();
     if let Some(opening) = schedule.opening.take() {
         events.push(payload::app_open(&opening));
-        if opening.crashed {
-            events.push(payload::app_crash(opening.last.as_ref()));
+        if let Some(crash) = &opening.crash {
+            events.push(payload::app_crash(crash));
         }
     }
     let engaged = super::with_activity(|a| a.take_engagement(now)).unwrap_or_default();

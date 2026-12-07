@@ -74,6 +74,8 @@
     "app_crash": {
       "parameters": {
         "uses": { "required": false, "type": "integer" },
+        "kind": { "required": false, "values": ["panic", "native"], "description": "panic: a Rust panic wrote a crash report. native: the process ended without a clean exit and wrote no report (a segfault, an abort, a GPU driver fault or a forced quit)." },
+        "crash_location": { "required": false, "description": "The panic's file:line, from the crate's folder on, at most 100 characters. Never message text. Only with kind panic." },
         "last_feature": { "required": false, "description": "Read from telemetry/breadcrumb.txt on the next start after a crash." },
         "last_category": { "required": false },
         "last_panel": { "required": false }
@@ -94,7 +96,7 @@
     "Umbra sends nothing when CI is set, under its own evals, or when started by cargo, and honors UMBRA_TELEMETRY=off|on|debug."
   ],
   "ga4Registration": {
-    "eventDimensions": ["app", "platform", "format", "category", "feature", "panel", "launch", "host", "kind", "last_feature", "last_category", "last_panel", "install_age", "schema"],
+    "eventDimensions": ["app", "platform", "format", "category", "feature", "panel", "launch", "host", "kind", "last_feature", "last_category", "last_panel", "crash_location", "install_age", "schema"],
     "userDimensions": ["app_version", "os", "arch"],
     "metrics": ["uses", "errors", "seconds"]
   }

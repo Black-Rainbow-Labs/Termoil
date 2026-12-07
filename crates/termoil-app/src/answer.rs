@@ -174,6 +174,7 @@ fn describe_value(action: &str, v: &Value) -> (String, Vec<String>) {
             format!("Termoil {}", v["version"].as_str().unwrap_or("?")),
             vec![format!("Built {}", v["build_date"].as_str().unwrap_or("?"))],
         ),
+        "list-themes" => themes_text(v),
         "list-shaders" => shaders_text(v),
         "list-cursor-effects" => cursor_effects_text(v),
         "wait-prompt" => match v["exit_code"].as_i64() {
@@ -182,6 +183,55 @@ fn describe_value(action: &str, v: &Value) -> (String, Vec<String>) {
         },
         _ => (action.to_string(), generic_lines(v)),
     }
+}
+
+/// How many theme names `themes_text` puts on one line.
+const THEME_COLUMNS: usize = 3;
+
+/// list-themes: the theme in effect, the featured themes, then every other theme, in columns with the one in
+/// effect marked `*`, and the actions that change it (task-3270). Before this the palette showed the JSON.
+fn themes_text(v: &Value) -> (String, Vec<String>) {
+    let current = v["current"].as_str().unwrap_or("");
+    let names = |key: &str| -> Vec<String> {
+        v[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+    };
+    let featured = names("featured");
+    let rest: Vec<String> = names("themes").into_iter().filter(|n| !featured.contains(n)).collect();
+    let width = featured.iter().chain(&rest).map(String::len).max().unwrap_or(0) + 2;
+    let mut lines = vec![
+        format!("In effect: {}.", if current.is_empty() { "none" } else { current }),
+        "Preview and pick one with choose-theme, or set one by name with set-theme.".into(),
+        String::new(),
+        format!("Featured ({}):", featured.len()),
+    ];
+    lines.extend(theme_columns(&featured, current, width));
+    if !rest.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("More themes ({}):", rest.len()));
+        lines.extend(theme_columns(&rest, current, width));
+    }
+    ("Themes".into(), lines)
+}
+
+/// Theme names laid out `THEME_COLUMNS` to a line, each in a cell `width` wide, the one in effect marked.
+///
+/// @param names - the names, in order
+/// @param current - the theme in effect
+/// @param width - the width of one cell, the longest name and its mark
+fn theme_columns(names: &[String], current: &str, width: usize) -> Vec<String> {
+    names
+        .chunks(THEME_COLUMNS)
+        .map(|row| {
+            let cells: Vec<String> = row
+                .iter()
+                .map(|name| {
+                    let mark = if name.eq_ignore_ascii_case(current) { "*" } else { " " };
+                    format!("{mark} {name:<width$}", width = width - 2)
+                })
+                .collect();
+            cells.join("  ").trim_end().to_owned()
+        })
+        .collect()
 }
 
 /// list-shaders: each built in shader with what it looks like, the one in effect marked.
@@ -285,6 +335,31 @@ fn split_lines(s: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn list_themes_is_text_in_columns_with_the_current_theme_marked() {
+        let v = json!({
+            "current": "Nord",
+            "featured": ["Unluminous Dark", "Nord"],
+            "themes": ["Unluminous Dark", "Nord", "Dracula", "Gruvbox Dark", "Solarized Light", "Tokyo Night"],
+        });
+        let a = describe(None, "list-themes", &Ok(v));
+        assert_eq!(a.title, "Themes");
+        assert_eq!(
+            a.lines,
+            vec![
+                "In effect: Nord.",
+                "Preview and pick one with choose-theme, or set one by name with set-theme.",
+                "",
+                "Featured (2):",
+                "  Unluminous Dark  * Nord",
+                "",
+                "More themes (4):",
+                "  Dracula            Gruvbox Dark       Solarized Light",
+                "  Tokyo Night",
+            ]
+        );
+    }
 
     #[test]
     fn check_for_updates_says_newer_or_up_to_date() {

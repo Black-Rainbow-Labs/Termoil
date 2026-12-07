@@ -187,3 +187,31 @@ fn an_unchanged_frame_runs_only_the_shader_and_matches_a_full_render() {
     draw(&mut r, &other, &g);
     assert_eq!(r.reused_frames(), 1, "a new shader draws the scene again into its new texture");
 }
+
+#[test]
+fn a_resize_a_reconfigure_or_a_hinting_change_draws_the_next_frame_in_full() {
+    // task-3270: after any of these the shader's frame texture may not hold the last scene, so the
+    // next frame must not reuse it.
+    let mut g = grid();
+    let f = frame(&mut g);
+    let Some(mut r) = renderer(&f) else { return };
+    r.set_shader(Some(CURSOR_LIGHT)).expect("compiles");
+    draw(&mut r, &f, &g);
+    draw(&mut r, &f, &g);
+    assert_eq!(r.reused_frames(), 1, "an unchanged frame is reused");
+    Renderer::resize(&mut r, f.width, f.height);
+    draw(&mut r, &f, &g);
+    assert_eq!(r.reused_frames(), 1, "the frame after a resize is drawn in full");
+    draw(&mut r, &f, &g);
+    assert_eq!(r.reused_frames(), 2, "and the one after that is reused again");
+    r.reconfigure();
+    draw(&mut r, &f, &g);
+    assert_eq!(r.reused_frames(), 2, "the frame after a reconfigure is drawn in full");
+    draw(&mut r, &f, &g);
+    assert_eq!(r.reused_frames(), 3);
+    Renderer::set_hinting(&mut r, false);
+    let after_hinting = draw(&mut r, &f, &g);
+    assert_eq!(r.reused_frames(), 3, "the frame after a hinting change is drawn in full");
+    assert!(!r.device_lost());
+    assert_eq!(after_hinting.width, f.width);
+}

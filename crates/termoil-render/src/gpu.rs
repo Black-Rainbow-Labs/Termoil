@@ -2,6 +2,8 @@
 //! (tests, the M2 measurement) or, in the app, into a window surface's texture.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use termoil_font::FontGrid;
@@ -54,6 +56,52 @@ pub struct VelloGpuRenderer {
     drawn: Option<SceneKey>,
     /// Frames drawn by the shader pass alone over the last scene (for tests).
     reused: u64,
+    /// The device's error count and lost flag, shared by every renderer on the device.
+    health: Arc<DeviceHealth>,
+    /// The device's error count when this renderer last looked.
+    errors_seen: u64,
+}
+
+/// What the device reported outside an error scope: how many errors, and whether it was lost.
+/// wgpu's own handler for such an error panics (`wgpu error: ...`), which ended the whole program
+/// over one bad frame. This handler counts the error, prints it, and lets the renderer draw the
+/// next frame in full; a lost device makes `render_layers` fail so the window can fall back to the
+/// CPU renderer (task-3270).
+#[derive(Default)]
+pub struct DeviceHealth {
+    errors: AtomicU64,
+    lost: AtomicBool,
+}
+
+impl DeviceHealth {
+    /// Installs the error and device lost handlers on `device` and returns what they record. A
+    /// device has one handler of each kind, so this runs once, where the device is made.
+    ///
+    /// @param device - the device to watch
+    pub fn watch(device: &wgpu::Device) -> Arc<DeviceHealth> {
+        let health = Arc::new(DeviceHealth::default());
+        let on_error = health.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            on_error.errors.fetch_add(1, Ordering::Relaxed);
+            eprintln!("termoil: GPU error, the next frame is drawn in full: {e}");
+        }));
+        let on_lost = health.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            on_lost.lost.store(true, Ordering::Relaxed);
+            eprintln!("termoil: the GPU device was lost ({reason:?}): {message}");
+        });
+        health
+    }
+
+    /// How many errors the device reported outside an error scope.
+    pub fn errors(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    /// True once the device was lost.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
 }
 
 /// A copy of what vello last drew into the shader's frame texture: the background and every
@@ -61,21 +109,26 @@ pub struct VelloGpuRenderer {
 /// texture. A shader that reads the time redraws at the display rate while nothing on screen
 /// changes, and encoding and rendering the whole scene for each of those frames cost about 2 ms
 /// of the UI thread at 120 Hz (task-2630).
+///
+/// `images` is the image textures' change count when the scene was drawn: an image uploaded or
+/// dropped since then means the frame texture may show an image that is gone (task-3270).
 #[derive(PartialEq)]
 struct SceneKey {
     background: Rgba,
     layers: Vec<(f32, f32, Frame)>,
+    images: u64,
 }
 
 impl SceneKey {
-    /// The key for drawing `layers` over `background`.
-    fn of(background: Rgba, layers: &[Layer<'_>]) -> SceneKey {
-        SceneKey { background, layers: layers.iter().map(|l| (l.x, l.y, l.frame.clone())).collect() }
+    /// The key for drawing `layers` over `background` with the image textures at `images` changes.
+    fn of(background: Rgba, layers: &[Layer<'_>], images: u64) -> SceneKey {
+        SceneKey { background, layers: layers.iter().map(|l| (l.x, l.y, l.frame.clone())).collect(), images }
     }
 
     /// True when drawing `layers` over `background` would draw what this key records.
-    fn matches(&self, background: Rgba, layers: &[Layer<'_>]) -> bool {
+    fn matches(&self, background: Rgba, layers: &[Layer<'_>], images: u64) -> bool {
         self.background == background
+            && self.images == images
             && self.layers.len() == layers.len()
             && self.layers.iter().zip(layers).all(|((x, y, f), l)| *x == l.x && *y == l.y && f == l.frame)
     }
@@ -94,6 +147,8 @@ struct GpuImages {
     textures: HashMap<(u32, u64), (TextureId, wgpu::Texture)>,
     bindings: TextureBindings,
     next_id: u64,
+    /// Counts every upload and every drop, so a reused frame can tell the textures changed.
+    changes: u64,
 }
 
 impl GpuImages {
@@ -117,12 +172,14 @@ impl GpuImages {
         let id = TextureId(self.next_id);
         self.bindings.insert(id, texture.create_view(&wgpu::TextureViewDescriptor::default()));
         self.textures.insert(key, (id, texture));
+        self.changes += 1;
         Some(id)
     }
 
     /// Drops the textures of images the terminal no longer holds.
     fn retain(&mut self, live: &[(u32, u64)]) {
         let bindings = &mut self.bindings;
+        let before = self.textures.len();
         self.textures.retain(|k, (id, _)| {
             let keep = live.contains(k);
             if !keep {
@@ -130,6 +187,7 @@ impl GpuImages {
             }
             keep
         });
+        self.changes += (before - self.textures.len()) as u64;
     }
 }
 
@@ -174,6 +232,7 @@ pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
+    health: Arc<DeviceHealth>,
 }
 
 impl GpuContext {
@@ -244,21 +303,26 @@ impl GpuContext {
     fn with_descriptor(desc: wgpu::InstanceDescriptor) -> Result<GpuContext, RenderError> {
         let backends = desc.backends;
         let instance = wgpu::Instance::new(desc);
-        let (adapter, device, queue, info) = request_device_for(&instance, None, false)
+        let (adapter, device, queue, info, health) = request_device_for(&instance, None, false)
             .ok_or_else(|| RenderError::Gpu(format!("no GPU adapter on {backends:?}")))?;
-        Ok(GpuContext { instance, adapter, device, queue, info })
+        Ok(GpuContext { instance, adapter, device, queue, info, health })
     }
 
     /// The adapter's description.
     pub fn info(&self) -> &wgpu::AdapterInfo {
         &self.info
     }
+
+    /// True once the shared device was lost; every renderer on it then fails, and a new context is needed.
+    pub fn is_lost(&self) -> bool {
+        self.health.is_lost()
+    }
 }
 
-/// Asks wgpu for an adapter and device. None when no adapter is usable.
+/// Asks wgpu for an adapter and device, with [`DeviceHealth`] watching it. None when no adapter is usable.
 pub fn request_device(fallback_adapter: bool) -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
     let instance = wgpu::Instance::default();
-    let (_, device, queue, info) = request_device_for(&instance, None, fallback_adapter)?;
+    let (_, device, queue, info, _) = request_device_for(&instance, None, fallback_adapter)?;
     Some((device, queue, info))
 }
 
@@ -272,10 +336,14 @@ fn power_preference() -> wgpu::PowerPreference {
     }
 }
 
-/// Asks an instance for an adapter (compatible with `surface` when given) and a device.
+/// The adapter, device, queue, adapter description and device health `request_device_for` returns.
+type Started = (wgpu::Adapter, wgpu::Device, wgpu::Queue, wgpu::AdapterInfo, Arc<DeviceHealth>);
+
+/// Asks an instance for an adapter (compatible with `surface` when given) and a device, and
+/// installs [`DeviceHealth`] on the device so a GPU error never panics.
 fn request_device_for(
     instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'static>>, fallback_adapter: bool,
-) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
+) -> Option<Started> {
     let opts = wgpu::RequestAdapterOptions {
         power_preference: power_preference(),
         force_fallback_adapter: fallback_adapter,
@@ -290,7 +358,8 @@ fn request_device_for(
         ..Default::default()
     };
     let (device, queue) = pollster::block_on(adapter.request_device(&desc)).ok()?;
-    Some((adapter, device, queue, info))
+    let health = DeviceHealth::watch(&device);
+    Some((adapter, device, queue, info, health))
 }
 
 /// Creates the offscreen texture frames are drawn into.
@@ -347,18 +416,12 @@ fn surface_config(
 impl VelloGpuRenderer {
     /// A renderer with an offscreen target of `width` by `height`, or None without a GPU.
     pub fn new_offscreen(width: u32, height: u32, atlas: bool) -> Option<VelloGpuRenderer> {
-        let (device, queue, adapter_info) = request_device(false)?;
+        let instance = wgpu::Instance::default();
+        let (_, device, queue, adapter_info, health) = request_device_for(&instance, None, false)?;
         let (w, h) = (clamp_dim(width), clamp_dim(height));
         let target = target_texture(&device, w, h);
-        Some(Self::assemble(
-            device,
-            queue,
-            adapter_info,
-            Target::Offscreen(target),
-            wgpu::TextureFormat::Rgba8Unorm,
-            (w, h),
-            atlas,
-        ))
+        let started = (device, queue, adapter_info, health);
+        Some(Self::assemble(started, Target::Offscreen(target), wgpu::TextureFormat::Rgba8Unorm, (w, h), atlas))
     }
 
     /// A renderer that presents into a window. `window` is anything wgpu can make a surface from
@@ -389,8 +452,8 @@ impl VelloGpuRenderer {
     /// winit requires on Windows and macOS.
     pub fn new_detached_in(ctx: &GpuContext, width: u32, height: u32, atlas: bool) -> VelloGpuRenderer {
         let (w, h) = (clamp_dim(width), clamp_dim(height));
-        let (device, queue, info) = (ctx.device.clone(), ctx.queue.clone(), ctx.info.clone());
-        Self::assemble(device, queue, info, Target::Detached, DETACHED_FORMAT, (w, h), atlas)
+        let started = (ctx.device.clone(), ctx.queue.clone(), ctx.info.clone(), ctx.health.clone());
+        Self::assemble(started, Target::Detached, DETACHED_FORMAT, (w, h), atlas)
     }
 
     /// Makes `window` this renderer's target: creates and configures its surface on `ctx` (the
@@ -416,16 +479,33 @@ impl VelloGpuRenderer {
             self.format = config.format;
             // The shader pipeline was built for the old format; the app sets the shader again.
             self.shader = None;
-            self.drawn = None;
         }
+        // A new surface, even of the same format: the next frame is drawn in full (task-3270).
+        self.drawn = None;
         self.target = Target::Surface { surface, config };
         Ok(())
     }
 
+    /// Configures the window surface again and draws the next frame in full. The window calls this
+    /// when it becomes visible again or moves to another display, where macOS may have replaced the
+    /// drawable behind the surface (task-3270). Without a surface it only drops the reused frame.
+    pub fn reconfigure(&mut self) {
+        if let Target::Surface { surface, config } = &self.target {
+            surface.configure(&self.device, config);
+        }
+        self.drawn = None;
+    }
+
+    /// True once the device this renderer draws on was lost. Every frame then fails, and the window
+    /// switches to the CPU renderer.
+    pub fn device_lost(&self) -> bool {
+        self.health.is_lost()
+    }
+
     /// Builds the renderer around a device and a target.
     fn assemble(
-        device: wgpu::Device, queue: wgpu::Queue, adapter_info: wgpu::AdapterInfo, target: Target,
-        format: wgpu::TextureFormat, (w, h): (u16, u16), atlas: bool,
+        (device, queue, adapter_info, health): (wgpu::Device, wgpu::Queue, wgpu::AdapterInfo, Arc<DeviceHealth>),
+        target: Target, format: wgpu::TextureFormat, (w, h): (u16, u16), atlas: bool,
     ) -> VelloGpuRenderer {
         let config = RenderTargetConfig { format, width: w, height: h };
         let (renderer, resources) = vello_gpu::Renderer::new(&device, &config);
@@ -448,6 +528,8 @@ impl VelloGpuRenderer {
             cursor: None,
             drawn: None,
             reused: 0,
+            errors_seen: health.errors(),
+            health,
         }
     }
 
@@ -545,10 +627,11 @@ impl VelloGpuRenderer {
     /// Encodes `layers` into the scene unless a shader is set and its frame texture already holds
     /// exactly them. Returns true when the scene was encoded and vello must render it.
     fn encode_if_changed(&mut self, background: Rgba, layers: &[Layer<'_>], grid: &FontGrid) -> bool {
-        if self.shader.is_some() && self.drawn.as_ref().is_some_and(|k| k.matches(background, layers)) {
+        let images = self.images.changes;
+        if self.shader.is_some() && self.drawn.as_ref().is_some_and(|k| k.matches(background, layers, images)) {
             return false;
         }
-        self.drawn = self.shader.is_some().then(|| SceneKey::of(background, layers));
+        self.drawn = None;
         self.scene.reset();
         let mut canvas = GpuCanvas {
             scene: &mut self.scene,
@@ -560,7 +643,24 @@ impl VelloGpuRenderer {
             queue: &self.queue,
         };
         draw_layers(&mut canvas, (self.size.0.into(), self.size.1.into()), background, layers, grid);
+        // Keyed after drawing, so the uploads this frame made are part of what the texture holds.
+        self.drawn = self.shader.is_some().then(|| SceneKey::of(background, layers, self.images.changes));
         true
+    }
+
+    /// Drops the reused frame when the device reported an error since the last frame, and fails
+    /// when the device was lost.
+    fn check_health(&mut self) -> Result<(), RenderError> {
+        if self.health.is_lost() {
+            self.drawn = None;
+            return Err(RenderError::Gpu("the GPU device was lost".into()));
+        }
+        let errors = self.health.errors();
+        if errors != self.errors_seen {
+            self.errors_seen = errors;
+            self.drawn = None;
+        }
+        Ok(())
     }
 
     /// Draws the frame into `out`: vello and the shader when the scene was encoded, otherwise the
@@ -580,24 +680,30 @@ impl VelloGpuRenderer {
     /// suboptimal (after a resize or a display change). A suboptimal texture still has the old size,
     /// so it is dropped and a new one taken after the reconfigure; presenting it put a frame of the
     /// old size on a window that had grown (task-2468).
-    fn acquire(&mut self) -> Result<Option<wgpu::SurfaceTexture>, RenderError> {
+    ///
+    /// The second value is true when the surface was configured again, and then the caller draws
+    /// the frame in full (task-3270).
+    fn acquire(&mut self) -> Result<(Option<wgpu::SurfaceTexture>, bool), RenderError> {
         let Target::Surface { surface, config } = &self.target else {
             return Err(RenderError::Gpu("not a surface".into()));
         };
         for attempt in 0..2 {
+            let again = attempt == 1;
             match surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(t) => return Ok(Some(t)),
-                wgpu::CurrentSurfaceTexture::Suboptimal(t) if attempt == 1 => return Ok(Some(t)),
+                wgpu::CurrentSurfaceTexture::Success(t) => return Ok((Some(t), again)),
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) if again => return Ok((Some(t), true)),
                 wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
                     drop(t);
                     surface.configure(&self.device, config);
                 }
-                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(None),
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    return Ok((None, again));
+                }
                 _ if attempt == 0 => surface.configure(&self.device, config),
                 _ => return Err(RenderError::Gpu("the window surface was lost".into())),
             }
         }
-        Ok(None)
+        Ok((None, true))
     }
 }
 
@@ -711,7 +817,8 @@ impl Renderer for VelloGpuRenderer {
         &mut self, background: Rgba, layers: &[Layer<'_>], grid: &FontGrid,
     ) -> Result<FrameStats, RenderError> {
         let start = Instant::now();
-        let encoded = self.encode_if_changed(background, layers, grid);
+        self.check_health()?;
+        let mut encoded = self.encode_if_changed(background, layers, grid);
         let encode = start.elapsed();
         let glyphs = layers.iter().map(|l| l.frame.glyph_count()).sum();
         if let Target::Offscreen(t) = &self.target {
@@ -720,11 +827,18 @@ impl Renderer for VelloGpuRenderer {
             self.wait_idle();
             return Ok(FrameStats { encode, total: start.elapsed(), glyphs, presented: true });
         }
-        let Some(frame) = self.acquire().inspect_err(|_| self.drawn = None)? else {
-            // vello drew nothing this time, so the shader's frame texture holds the older scene.
+        let (frame, reconfigured) = self.acquire().inspect_err(|_| self.drawn = None)?;
+        let Some(frame) = frame else {
+            // vello drew nothing this time (occluded, timed out or lost), so the shader's frame
+            // texture holds the older scene.
             self.drawn = None;
             return Ok(FrameStats { encode, total: start.elapsed(), glyphs: 0, presented: false });
         };
+        if reconfigured && !encoded {
+            // The surface was configured again: draw this frame in full instead of reusing one.
+            self.drawn = None;
+            encoded = self.encode_if_changed(background, layers, grid);
+        }
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.submit_frame(&view, encoded)?;
         self.queue.present(frame);
@@ -754,5 +868,23 @@ impl Renderer for VelloGpuRenderer {
             self.adapter_info.backend,
             if self.atlas { " (glyph atlas)" } else { "" }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_gpu_error_outside_an_error_scope_is_counted_and_does_not_panic() {
+        // task-3270: wgpu's own handler for such an error panics and ends the program.
+        let instance = wgpu::Instance::default();
+        let Some((_, device, _queue, _, health)) = super::request_device_for(&instance, None, false) else {
+            eprintln!("gpu error test skipped: no GPU adapter");
+            return;
+        };
+        let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE;
+        let desc = wgpu::BufferDescriptor { label: None, size: 16, usage, mapped_at_creation: false };
+        let _ = device.create_buffer(&desc);
+        assert_eq!(health.errors(), 1, "the invalid buffer was counted");
+        assert!(!health.is_lost());
     }
 }

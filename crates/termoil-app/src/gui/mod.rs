@@ -922,7 +922,13 @@ impl ApplicationHandler<UserEvent> for Gui {
                 ws.refresh_frame_interval();
                 note_geometry(ws, app);
             }
+            WindowEvent::Occluded(false) => {
+                // Visible again, perhaps after sleep: macOS may have replaced the surface's drawable.
+                ws.painter.reconfigure();
+                ws.window.request_redraw();
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                ws.painter.reconfigure();
                 ws.scale = scale_factor;
                 ws.refont(app);
                 ws.relayout(app);
@@ -973,6 +979,13 @@ impl ApplicationHandler<UserEvent> for Gui {
             _ => {}
         }
         self.apply_effects(el);
+    }
+
+    /// The event loop is ending. On macOS, Quit from the application menu, the Dock or a log out ends the
+    /// process right after this without returning from `run_app`, so the clean exit is recorded here as
+    /// well as in `main`; otherwise the next start would count a native crash (task-3270).
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        crate::telemetry::crashes::clean_exit();
     }
 
     /// Wakes windows waiting on synchronized output, and drives the latency benchmark.
